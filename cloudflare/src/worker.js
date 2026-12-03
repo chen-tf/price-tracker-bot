@@ -1,10 +1,10 @@
 import { fetchProduct, productUrl } from './momo.js';
 import { acceptPrices, pollPrices, trackedGoods } from './sync.js';
-import { backToList, listPage, productDetail } from './presentation.js';
+import { backToList, listPage, productDetail, targetPrompt, targetSaved } from './presentation.js';
 
 const now = () => Math.floor(Date.now() / 1000);
 const statement = (env, sql, ...args) => env.DB.prepare(sql).bind(...args);
-const help = '/my 顯示追蹤清單\n/add 貼上 momo 商品網址加入追蹤\n/price 商品網址：即時查價\n/clear 刪除指定商品\n/clearall 清空追蹤清單\n/cancel 放棄操作';
+const help = '/my 顯示追蹤清單，可於商品詳情設定通知價格\n/add 貼上 momo 商品網址加入追蹤\n/price 商品網址：即時查價\n/clear 刪除指定商品\n/clearall 清空追蹤清單\n/cancel 放棄操作';
 
 function messagePayload(text, extra = {}) {
   return { text, link_preview_options: { is_disabled: true }, ...extra };
@@ -85,11 +85,40 @@ async function planUpdate(env, update, getProduct) {
     const { text, ...extra } = payload;
     respond(text, { ...extra, ...(callback?.message?.message_id ? { edit_message_id: callback.message.message_id } : {}) });
   };
-  const subscriptions = () => statement(env, `SELECT g.*, s.price AS original_price FROM user_sub_good s
+  const subscriptions = () => statement(env, `SELECT g.*, s.price AS original_price, s.target_price FROM user_sub_good s
     JOIN good_info g ON g.id = s.good_id WHERE s.user_id = ? AND s.state = 1 ORDER BY s.create_time, s.id`, userId).all();
+  const user = await statement(env, 'SELECT pending_action FROM "user" WHERE id = ?', userId).first();
+  let pending;
+  try { pending = JSON.parse(user?.pending_action || 'null'); } catch { /* Legacy add state is not JSON. */ }
+  if (pending?.kind !== 'target') pending = null;
+  const clearPending = () => writes.push(statement(env, 'UPDATE "user" SET pending_action = NULL WHERE id = ?', userId));
+  const subscription = goodId => statement(env, `SELECT g.*, s.price AS original_price, s.target_price FROM user_sub_good s
+    JOIN good_info g ON g.id = s.good_id WHERE s.user_id = ? AND s.state = 1 AND s.good_id = ?`, userId, goodId).first();
+  const saveTarget = async value => {
+    const good = await subscription(pending.goodId);
+    clearPending();
+    if (!good) show({ text: '這件商品已不在你的追蹤清單。', reply_markup: backToList(pending.page) });
+    else {
+      writes.push(statement(env, `UPDATE user_sub_good SET target_price = ?, update_time = CURRENT_TIMESTAMP
+        WHERE user_id = ? AND good_id = ? AND state = 1`, value, userId, good.id));
+      show(targetSaved({ ...good, target_price: value }, pending.page, value === null));
+    }
+  };
   if (callback) {
+    const targetAction = /^(targetcancel|targetreset):(\d+)$/.exec(callback.data || '');
+    if (targetAction) {
+      if (!pending || pending.token !== targetAction[2]) respond('這個設定操作已結束，請從商品詳情重新操作。');
+      else if (targetAction[1] === 'targetreset') await saveTarget(null);
+      else {
+        clearPending();
+        const good = await subscription(pending.goodId);
+        show(good ? productDetail(good, pending.page) : { text: '這件商品已不在你的追蹤清單。', reply_markup: backToList(pending.page) });
+      }
+      return writes;
+    }
+    if (pending) clearPending();
     const pageMatch = /^page:(\d{1,6})$/.exec(callback.data || '');
-    const action = /^(detail|refresh|remove):(\d+(?:\s+\/add)?):(\d{1,6})$/.exec(callback.data || '');
+    const action = /^(detail|refresh|remove|target):(\d+(?:\s+\/add)?):(\d{1,6})$/.exec(callback.data || '');
     if (pageMatch) show(listPage((await subscriptions()).results, Number(pageMatch[1])));
     else if (/^(?:clear:)?\d+(?:\s+\/add)?$/.test(callback.data || '') || action?.[1] === 'remove') {
       const goodId = action ? action[2] : callback.data.replace(/^clear:/, '');
@@ -102,10 +131,14 @@ async function planUpdate(env, update, getProduct) {
     } else if (action) {
       const [, kind, goodId, pageText] = action;
       const page = Number(pageText);
-      const good = await statement(env, `SELECT g.*, s.price AS original_price FROM user_sub_good s
-        JOIN good_info g ON g.id = s.good_id WHERE s.user_id = ? AND s.state = 1 AND s.good_id = ?`, userId, goodId).first();
+      const good = await subscription(goodId);
       if (!good) show({ text: '這件商品已不在你的追蹤清單。', reply_markup: backToList(page) });
-      else if (kind === 'detail') show(productDetail(good, page));
+      else if (kind === 'target') {
+        const token = String(update.update_id);
+        writes.push(statement(env, 'UPDATE "user" SET pending_action = ? WHERE id = ?',
+          JSON.stringify({ kind: 'target', goodId, page, token }), userId));
+        show(targetPrompt(good, page, token));
+      } else if (kind === 'detail') show(productDetail(good, page));
       else {
         try {
           const fresh = await getProduct(goodId);
@@ -124,6 +157,18 @@ async function planUpdate(env, update, getProduct) {
   const [rawCommand] = text.split(/\s/);
   const command = rawCommand.split('@')[0].toLowerCase();
   const argument = text.slice(rawCommand.length).trim();
+  if (pending) {
+    if (text.startsWith('/') || /https:\/\//i.test(text)) clearPending();
+    else {
+      const amount = /^(?:[0-9]+|[1-9][0-9]{0,2}(?:,[0-9]{3})+)$/.test(text) ? Number(text.replaceAll(',', '')) : NaN;
+      if (!Number.isSafeInteger(amount) || amount <= 0) {
+        respond('請輸入大於 0 的整數，例如 8000 或 8,000；不接受小數。也可以輸入 /cancel 取消。', {
+          reply_markup: { inline_keyboard: [[{ text: '取消', callback_data: `targetcancel:${pending.token}` }]] },
+        });
+      } else await saveTarget(amount);
+      return writes;
+    }
+  }
   if (command === '/start' || command === '/help') respond(help);
   else if (command === '/price') {
     if (!argument) respond('請輸入 /price momo商品網址，即時查詢價格與庫存。');
@@ -167,13 +212,16 @@ async function planUpdate(env, update, getProduct) {
         SELECT ?, ?, ?, ? WHERE
           (SELECT COUNT(*) FROM user_sub_good WHERE user_id = ? AND state = 1) < 20
           OR EXISTS (SELECT 1 FROM user_sub_good WHERE user_id = ? AND good_id = ? AND state = 1)
-        ON CONFLICT(user_id, good_id) DO UPDATE SET price = excluded.price, state = 1,
+        ON CONFLICT(user_id, good_id) DO UPDATE SET price = excluded.price,
+          target_price = CASE WHEN user_sub_good.state = 1 THEN user_sub_good.target_price ELSE NULL END, state = 1,
           is_notified = 0, update_time = CURRENT_TIMESTAMP`,
       crypto.randomUUID(), userId, fresh.id, fresh.price, userId, userId, fresh.id));
       writes.push(statement(env, `INSERT OR IGNORE INTO outbox(id, user_id, payload, created_at, priority)
         SELECT ?, ?, CASE WHEN EXISTS (SELECT 1 FROM user_sub_good WHERE user_id = ? AND good_id = ? AND state = 1)
           THEN ? ELSE ? END, ?, 0`, `update:${update.update_id}:reply`, userId, userId, fresh.id,
-      JSON.stringify(messagePayload(`已追蹤 ${fresh.name}\n加入時價格：${fresh.price}\n${productUrl(fresh.id)}`)),
+      JSON.stringify(messagePayload(`已追蹤 ${fresh.name}\n加入時價格：${fresh.price}\n${productUrl(fresh.id)}`, {
+        reply_markup: { inline_keyboard: [[{ text: '設定通知價格', callback_data: `target:${fresh.id}:0` }]] },
+      })),
       JSON.stringify(messagePayload('最多可追蹤 20 件商品，請先移除部分商品。')), now()));
       writes.push(statement(env, 'UPDATE "user" SET pending_action = NULL WHERE id = ?', userId));
     } catch (error) {
