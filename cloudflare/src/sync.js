@@ -59,15 +59,15 @@ export async function acceptPrices(request, env) {
     writes.push(statement(env, `INSERT OR IGNORE INTO outbox(id, user_id, subscription_id, payload, created_at)
       SELECT ? || g.id || ':' || s.id, s.user_id, s.id,
         json_object('text', j.value ->> '$.name' || char(10) ||
-          CASE WHEN g.price != j.value ->> '$.price' AND s.price > j.value ->> '$.price'
-            THEN '目前價格為 ' || CAST(j.value ->> '$.price' AS INTEGER) || '，低於加入追蹤時的 ' || s.price || char(10) ELSE '' END ||
+          CASE WHEN g.price != j.value ->> '$.price' AND COALESCE(s.target_price, s.price) > j.value ->> '$.price'
+            THEN '目前價格為 ' || CAST(j.value ->> '$.price' AS INTEGER) || '，低於' || CASE WHEN s.target_price IS NULL THEN '加入追蹤時的 ' ELSE '自訂通知價格 ' END || COALESCE(s.target_price, s.price) || char(10) ELSE '' END ||
           CASE WHEN g.stock_state = 0 AND j.value ->> '$.stock_state' = 1
             THEN '目前已經可購買！' || char(10) ELSE '' END || char(10) || (j.value ->> '$.url'),
           'link_preview_options', json_object('is_disabled', json('true'))), ?
       FROM json_each(?) j JOIN good_info g ON g.id = j.value ->> '$.id'
         JOIN user_sub_good s ON s.good_id = g.id JOIN "user" u ON u.id = s.user_id
       WHERE s.state = 1 AND u.state = 1 AND (COALESCE(g.last_checked, g.last_success, 0) < j.value ->> '$.observed_at')
-        AND ((g.price != j.value ->> '$.price' AND s.price > j.value ->> '$.price')
+        AND ((g.price != j.value ->> '$.price' AND COALESCE(s.target_price, s.price) > j.value ->> '$.price')
           OR (g.stock_state = 0 AND j.value ->> '$.stock_state' = 1))`, `sync:${body.run_id}:`, timestamp, data));
     writes.push(statement(env, `UPDATE good_info AS g SET name = j.value ->> '$.name', price = j.value ->> '$.price',
       stock_state = j.value ->> '$.stock_state', source_id = COALESCE(j.value ->> '$.source_id', g.source_id), version = g.version + 1,

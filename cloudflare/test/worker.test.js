@@ -609,3 +609,151 @@ test('registration rolls back with a failed command transaction', async t => {
   assert.equal(db.prepare('SELECT COUNT(*) n FROM "user"').get().n, 0);
   assert.equal(db.prepare('SELECT status FROM telegram_update').get().status, 'pending');
 });
+
+const noTargetFetch = () => { throw new Error('target settings must not fetch momo'); };
+const targetReply = (db, id) => JSON.parse(db.prepare('SELECT payload FROM outbox WHERE id=?').get(`update:${id}:reply`).payload);
+const targetState = db => JSON.parse(db.prepare('SELECT pending_action FROM "user" WHERE id=\'10\'').get().pending_action);
+
+test('target settings save formatted prices privately without changing observations or queued notifications', async t => {
+  const { db, env } = setup(t); seed(db);
+  await acceptPrices(priceRequest([fresh()]), env);
+  const queued = db.prepare('SELECT id,payload FROM outbox').all();
+  const original = db.prepare('SELECT * FROM good_info').get();
+  click(db, 1, 'target:123:2'); await processOneUpdate(env, noTargetFetch);
+  assert.equal(targetState(db).page, 2);
+  assert.match(targetReply(db, 1).text, /目前通知：低於 \$1,000（預設）/);
+  incoming(db, 2, ' 1,200 '); await processOneUpdate(env, noTargetFetch);
+  assert.equal(targetState(db), null);
+  assert.match(targetReply(db, 2).text, /已設定，價格低於 \$1,200 時通知[\s\S]*最後紀錄價格已低於此門檻/);
+  assert.equal(targetReply(db, 2).edit_message_id, undefined);
+  assert.deepEqual(db.prepare('SELECT price,target_price FROM user_sub_good ORDER BY user_id').all().map(r => ({ ...r })),
+    [{ price: 1000, target_price: 1200 }, { price: 800, target_price: null }]);
+  assert.deepEqual(db.prepare('SELECT * FROM good_info').get(), original);
+  assert.deepEqual(db.prepare('SELECT id,payload FROM outbox WHERE priority=1').all(), queued);
+  incoming(db, 2, '600'); assert.equal(await processOneUpdate(env, noTargetFetch), false);
+  assert.equal(db.prepare("SELECT target_price FROM user_sub_good WHERE id='sub-10'").get().target_price, 1200);
+  click(db, 3, 'target:123:2'); await processOneUpdate(env, noTargetFetch);
+  click(db, 4, 'targetreset:3'); await processOneUpdate(env, noTargetFetch);
+  assert.equal(db.prepare("SELECT target_price FROM user_sub_good WHERE id='sub-10'").get().target_price, null);
+  assert.match(targetReply(db, 4).text, /已恢復加入時價格，價格低於 \$1,000/);
+  assert.equal(targetReply(db, 4).edit_message_id, 88);
+});
+
+test('invalid target amounts keep the active prompt and safe positive integers can be saved', async t => {
+  const { db, env } = setup(t); seed(db);
+  let id = 1;
+  click(db, id++, 'target:123:0'); await processOneUpdate(env, noTargetFetch);
+  const pending = targetState(db);
+  for (const text of ['0', '-1', '1.5', '1e3', 'NaN', 'abc', '$800', '8,00', '0,800', '1,000,00', '9007199254740992', '', '1 000']) {
+    incoming(db, id, text); await processOneUpdate(env, noTargetFetch);
+    assert.match(targetReply(db, id++).text, /請輸入大於 0 的整數/);
+    assert.deepEqual(targetState(db), pending);
+    assert.equal(db.prepare("SELECT target_price FROM user_sub_good WHERE id='sub-10'").get().target_price, null);
+  }
+  incoming(db, id++, '9007199254740991'); await processOneUpdate(env, noTargetFetch);
+  assert.equal(db.prepare("SELECT target_price FROM user_sub_good WHERE id='sub-10'").get().target_price, Number.MAX_SAFE_INTEGER);
+  click(db, id++, 'target:123:0'); await processOneUpdate(env, noTargetFetch);
+  incoming(db, id++, '1'); await processOneUpdate(env, noTargetFetch);
+  assert.equal(db.prepare("SELECT target_price FROM user_sub_good WHERE id='sub-10'").get().target_price, 1);
+});
+
+test('old cancel and reset buttons cannot interfere with the latest target selection', async t => {
+  const { db, env } = setup(t); seed(db);
+  db.exec(`INSERT INTO good_info(id,name,price,stock_state) VALUES ('456','另一件',2000,1);
+    INSERT INTO user_sub_good(id,user_id,good_id,price) VALUES ('other','10','456',2000);`);
+  click(db, 1, 'target:123:0'); await processOneUpdate(env, noTargetFetch);
+  click(db, 2, 'target:456:1'); await processOneUpdate(env, noTargetFetch);
+  for (const [id, data] of [[3, 'targetcancel:1'], [4, 'targetreset:1']]) {
+    click(db, id, data); await processOneUpdate(env, noTargetFetch);
+    assert.equal(targetState(db).goodId, '456');
+    assert.equal(targetReply(db, id).edit_message_id, undefined);
+  }
+  incoming(db, 5, '1500'); await processOneUpdate(env, noTargetFetch);
+  assert.deepEqual(db.prepare("SELECT target_price FROM user_sub_good WHERE user_id='10' ORDER BY good_id").all().map(r => r.target_price), [null, 1500]);
+  click(db, 6, 'targetreset:2'); await processOneUpdate(env, noTargetFetch);
+  assert.equal(db.prepare("SELECT target_price FROM user_sub_good WHERE id='other'").get().target_price, 1500);
+});
+
+test('navigation, commands and active cancel buttons end target input without changing saved settings', async t => {
+  const { db, env } = setup(t); seed(db);
+  db.exec("UPDATE user_sub_good SET target_price=700 WHERE user_id='10'");
+  let id = 1;
+  for (const action of ['button', '/cancel', '/my', '/help', '/unknown', '/add', 'page:0', 'detail:123:0']) {
+    const promptId = id++;
+    click(db, promptId, 'target:123:0'); await processOneUpdate(env, noTargetFetch);
+    if (action === 'button') click(db, id++, `targetcancel:${promptId}`);
+    else if (action.startsWith('/')) incoming(db, id++, action);
+    else click(db, id++, action);
+    await processOneUpdate(env, noTargetFetch);
+    const stored = db.prepare('SELECT pending_action FROM "user" WHERE id=\'10\'').get().pending_action;
+    assert.equal(stored, action === '/add' ? 'add' : null);
+    incoming(db, id++, '600'); await processOneUpdate(env, noTargetFetch);
+    assert.equal(db.prepare("SELECT target_price FROM user_sub_good WHERE id='sub-10'").get().target_price, 700);
+  }
+});
+
+test('target callbacks and input require an active subscription owned by the private chat user', async t => {
+  const { db, env } = setup(t); seed(db);
+  db.exec("UPDATE user_sub_good SET state=0 WHERE user_id='20'");
+  click(db, 1, 'target:123:0', 20); await processOneUpdate(env, noTargetFetch);
+  assert.match(targetReply(db, 1).text, /已不在你的追蹤清單/);
+  click(db, 2, 'target:123:0'); await processOneUpdate(env, noTargetFetch);
+  click(db, 3, 'targetreset:2', 20); await processOneUpdate(env, noTargetFetch);
+  assert.equal(targetState(db).token, '2');
+  db.exec("UPDATE user_sub_good SET state=0 WHERE user_id='10'");
+  incoming(db, 4, '500'); await processOneUpdate(env, noTargetFetch);
+  assert.match(targetReply(db, 4).text, /已不在你的追蹤清單/);
+  assert.equal(db.prepare("SELECT target_price FROM user_sub_good WHERE id='sub-10'").get().target_price, null);
+  incoming(db, 5, '', 10, { message: undefined, callback_query: { from: { id: 10 }, data: 'target:123:0', message: { chat: { id: -1, type: 'group' } } } });
+  await processOneUpdate(env, noTargetFetch);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM outbox WHERE id='update:5:reply'").get().n, 0);
+});
+
+test('active re-add keeps targets while removal and re-subscription restore the default', async t => {
+  const { db, env } = setup(t); seed(db);
+  db.exec("UPDATE user_sub_good SET target_price=700 WHERE user_id='10'");
+  const fetchGood = async () => ({ id: '123', name: '商品', price: 950, stock_state: 1 });
+  incoming(db, 1, '/add https://www.momoshop.com.tw/product/123'); await processOneUpdate(env, fetchGood);
+  assert.equal(db.prepare("SELECT target_price FROM user_sub_good WHERE id='sub-10'").get().target_price, 700);
+  assert.equal(targetReply(db, 1).reply_markup.inline_keyboard[0][0].callback_data, 'target:123:0');
+  click(db, 2, 'target:123:0'); await processOneUpdate(env, noTargetFetch);
+  click(db, 3, 'remove:123:0'); await processOneUpdate(env, noTargetFetch);
+  assert.equal(targetState(db), null);
+  incoming(db, 4, 'https://www.momoshop.com.tw/product/123'); await processOneUpdate(env, fetchGood);
+  assert.deepEqual({ ...db.prepare("SELECT price,target_price,state FROM user_sub_good WHERE id='sub-10'").get() },
+    { price: 950, target_price: null, state: 1 });
+});
+
+test('saving a target and clearing its prompt roll back together if its durable reply fails', async t => {
+  const { db, env } = setup(t); seed(db);
+  click(db, 1, 'target:123:0'); await processOneUpdate(env, noTargetFetch);
+  incoming(db, 2, '700');
+  db.exec("CREATE TRIGGER reject_target_reply BEFORE INSERT ON outbox WHEN NEW.id='update:2:reply' BEGIN SELECT RAISE(ABORT, 'reply failure'); END;");
+  await assert.rejects(processOneUpdate(env, noTargetFetch), /reply failure/);
+  assert.equal(targetState(db).token, '1');
+  assert.equal(db.prepare("SELECT target_price FROM user_sub_good WHERE id='sub-10'").get().target_price, null);
+});
+
+test('custom thresholds apply strictly per user while price changes and restocks keep existing semantics', async t => {
+  for (const price of [900, 800, 799]) {
+    const { db, env } = setup(t); seed(db);
+    db.exec("UPDATE good_info SET stock_state=1; UPDATE user_sub_good SET target_price=800 WHERE user_id='10'");
+    await acceptPrices(priceRequest([fresh({ price })]), env);
+    const alerts = db.prepare('SELECT user_id,payload FROM outbox').all();
+    assert.equal(alerts.length, price < 800 ? 2 : 0);
+    if (alerts.length) {
+      assert.match(JSON.parse(alerts.find(a => a.user_id === '10').payload).text, /低於自訂通知價格 800/);
+      assert.match(JSON.parse(alerts.find(a => a.user_id === '20').payload).text, /低於加入追蹤時的 800/);
+    }
+  }
+  const { db, env } = setup(t); seed(db);
+  db.exec("UPDATE good_info SET price=900,stock_state=1; UPDATE user_sub_good SET target_price=1000 WHERE user_id='10'");
+  await acceptPrices(priceRequest([fresh({ price: 950 })]), env);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM outbox').get().n, 1);
+  assert.match(JSON.parse(db.prepare('SELECT payload FROM outbox').get().payload).text, /低於自訂通知價格 1000/);
+  db.exec("DELETE FROM outbox; UPDATE good_info SET price=950,stock_state=0,last_checked=NULL,last_success=NULL");
+  await acceptPrices(priceRequest([fresh({ price: 950 })], '124'), env);
+  const restocks = db.prepare('SELECT payload FROM outbox').all().map(r => JSON.parse(r.payload).text);
+  assert.equal(restocks.length, 2);
+  for (const text of restocks) { assert.match(text, /已經可購買/); assert.doesNotMatch(text, /低於/); }
+});
