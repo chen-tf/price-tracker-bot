@@ -12,7 +12,7 @@
     "db:remote": "wrangler d1 migrations apply price-tracker --remote"
   },
   "devDependencies": {
-    "miniflare": "5.20261119.0-beta",
+    "miniflare": "5.20261208.1",
     "wrangler": "4.173.1"
   },
   "engines": {
